@@ -48,6 +48,14 @@ jobs:
         with:
           submodules: recursive
 
+      # windows-2022 image 20261207 no longer ships unzip in Git Bash (flutter-action and the
+      # usbmmidd step both need it).
+      - name: Ensure unzip
+        shell: bash
+        run: |
+          command -v unzip || choco install unzip -y --no-progress
+          unzip -v | head -1
+
       - name: Restore bridge files
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
@@ -157,6 +165,14 @@ jobs:
         with:
           submodules: recursive
 
+      # windows-2022 image 20261207 no longer ships unzip in Git Bash (flutter-action and the
+      # usbmmidd step both need it).
+      - name: Ensure unzip
+        shell: bash
+        run: |
+          command -v unzip || choco install unzip -y --no-progress
+          unzip -v | head -1
+
       - name: Apply Yuanhong branding
         shell: bash
         run: python3 res/yuanhong/apply.py YuanhongSupport
@@ -243,6 +259,14 @@ jobs:
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           submodules: recursive
+
+      # windows-2022 image 20261207 no longer ships unzip in Git Bash (flutter-action and the
+      # usbmmidd step both need it).
+      - name: Ensure unzip
+        shell: bash
+        run: |
+          command -v unzip || choco install unzip -y --no-progress
+          unzip -v | head -1
 
       - name: Apply Yuanhong branding
         shell: bash
@@ -418,7 +442,9 @@ jobs:
       matrix:
         job:
           - { arch: aarch64, target: aarch64-unknown-linux-gnu, distro: ubuntu18.04, deb_arch: arm64, sciter_arch: arm64, vcpkg-triplet: arm64-linux }
-          - { arch: armv7, target: armv7-unknown-linux-gnueabihf, distro: ubuntu18.04-rustdesk, deb_arch: armhf, sciter_arch: arm32, vcpkg-triplet: arm-linux }
+          # armv7 (armhf) is disabled: GitHub's arm64 runners stopped executing 32-bit ARM
+          # ("exec format error"), and building it under qemu would take hours.
+          # - { arch: armv7, target: armv7-unknown-linux-gnueabihf, distro: ubuntu18.04-rustdesk, deb_arch: armhf, sciter_arch: arm32, vcpkg-triplet: arm-linux }
     env:
       ARMV7_VCPKG_COMMIT_ID: "6f29f12e82a8293156836ad81cc9bf5af41fe836"
       SCITER_ARMV7_CMAKE_VERSION: "3.29.7"
