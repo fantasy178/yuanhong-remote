@@ -610,6 +610,163 @@ jobs:
           path: ./out
           if-no-files-found: error
 
+  # Raspberry Pi 5 alternative: the Flutter UI instead of Sciter, built the way upstream builds its
+  # aarch64 Linux deb (host vcpkg, Rust + flutter-elinux in an 18.04 container). Same APP_NAME and
+  # package name as the Sciter deb (yuanhongsupport), so install one or the other.
+  customer-linux-flutter-arm64:
+    name: customer (flutter linux aarch64)
+    needs: [generate-bridge]
+    runs-on: ubuntu-22.04-arm
+    env:
+      VCPKG_CMAKE_VERSION: "4.3.0"
+    steps:
+      - name: Export GitHub Actions cache environment variables
+        uses: actions/github-script@d7906e4ad0b1822421a7e6a35d5ca353c962f410 # v6
+        with:
+          script: |
+            core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL || '');
+            core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
+
+      - name: Maximize build space
+        run: |
+          sudo rm -rf /opt/ghc /usr/local/lib/android /usr/share/dotnet
+          sudo apt-get update -y
+          sudo apt-get install -y nasm libva-dev
+
+      - name: Checkout source code
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          submodules: recursive
+
+      - name: Apply Yuanhong branding
+        run: |
+          python3 res/yuanhong/apply.py YuanhongSupport
+          python3 res/yuanhong/apply_linux.py YuanhongSupport "元鴻遠端"
+          # linux.rs runs /usr/bin/<app name lower-case> for the service, so the Flutter runner
+          # executable must carry that name.
+          sed -i 's/set(BINARY_NAME "rustdesk")/set(BINARY_NAME "yuanhongsupport")/' flutter/linux/CMakeLists.txt
+          grep -q 'set(BINARY_NAME "yuanhongsupport")' flutter/linux/CMakeLists.txt
+          # only build cdylib
+          sed -i "s/\[\"cdylib\", \"staticlib\", \"rlib\"\]/\[\"cdylib\"\]/g" Cargo.toml
+
+      - name: Set Swap Space
+        uses: pierotofy/set-swap-space@49819abfb41bd9b44fb781159c033dba90353a7c # v1.0
+        with:
+          swap-size-gb: 12
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: ${{ env.SCITER_RUST_VERSION }}
+          targets: aarch64-unknown-linux-gnu
+          components: "rustfmt"
+
+      - name: Save Rust toolchain version
+        run: echo "RUST_TOOLCHAIN_VERSION=$(cargo --version | awk '{print $2}')" >> $GITHUB_ENV
+
+      - name: Restore bridge files
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: bridge-artifact
+          path: ./
+
+      - name: Install CMake for vcpkg
+        run: |
+          python3 -m pip install --user "cmake==${VCPKG_CMAKE_VERSION}"
+          user_base="$(python3 -m site --user-base)"
+          "${user_base}/bin/cmake" --version
+          echo "${user_base}/bin" >> "${GITHUB_PATH}"
+
+      - name: Setup vcpkg
+        uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2 # v11
+        with:
+          vcpkgDirectory: /opt/artifacts/vcpkg
+          vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
+          doNotCache: false
+
+      - name: Install vcpkg dependencies
+        shell: bash
+        run: |
+          if ! $VCPKG_ROOT/vcpkg install --triplet arm64-linux --x-install-root="$VCPKG_ROOT/installed"; then
+            find "${VCPKG_ROOT}/" -name "*.log" | while read -r f; do echo "$f:"; cat "$f"; done
+            exit 1
+          fi
+
+      - uses: rustdesk-org/run-on-arch-action@d3fcfbb632b84cf7f6bc772bfaaa2c2f4f8789a8
+        name: Build flutter bundle and deb
+        with:
+          arch: aarch64
+          distro: ubuntu18.04
+          githubToken: ${{ github.token }}
+          dockerRunArgs: |
+            --volume "${PWD}:/workspace"
+            --volume "/opt/artifacts:/opt/artifacts"
+          shell: /bin/bash
+          install: |
+            apt-get update -y
+            apt-get install -y build-essential clang cmake curl gcc git g++ libayatana-appindicator3-dev \
+              libasound2-dev libclang-10-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+              libgtk-3-dev libpulse-dev libva-dev libxcb-randr0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+              libxdo-dev libxfixes-dev llvm-10-dev nasm ninja-build pkg-config tree python3 rpm unzip \
+              wget xz-utils libssl-dev
+            # we have libopus compiled by us.
+            apt-get remove -y libopus-dev || true
+          run: |
+            set -e
+            git config --global --add safe.directory "*"
+            pushd /opt
+            wget -O rust.tar.gz https://static.rust-lang.org/dist/rust-${{ env.RUST_TOOLCHAIN_VERSION }}-aarch64-unknown-linux-gnu.tar.gz
+            tar -zxf rust.tar.gz && rm rust.tar.gz
+            (cd rust-${{ env.RUST_TOOLCHAIN_VERSION }}-aarch64-unknown-linux-gnu && ./install.sh)
+            rm -rf rust-${{ env.RUST_TOOLCHAIN_VERSION }}-aarch64-unknown-linux-gnu
+            popd
+            mkdir -p ~/.cargo/
+            printf "[source.crates-io]\nregistry = 'sparse+https://index.crates.io/'\n" > ~/.cargo/config
+            cd /workspace
+            export VCPKG_ROOT=/opt/artifacts/vcpkg
+            export CARGO_INCREMENTAL=0
+            cargo build --locked --lib --jobs 3 --features hwcodec,flutter,unix-file-copy-paste --release
+            rm -rf target/release/deps target/release/build
+            rm -rf ~/.cargo
+            # The official Dart SDK does not run on arm64 Linux hosts here; upstream uses flutter-elinux.
+            pushd /opt
+            wget -q https://storage.googleapis.com/flutter_infra_release/releases/stable/linux/flutter_linux_${{ env.FLUTTER_VERSION }}-stable.tar.xz
+            tar xf flutter_linux_${{ env.FLUTTER_VERSION }}-stable.tar.xz
+            git clone https://github.com/sony/flutter-elinux.git
+            pushd flutter-elinux
+            git reset --hard ${{ env.FLUTTER_VERSION }}
+            bin/flutter-elinux doctor -v
+            bin/flutter-elinux precache --linux
+            popd
+            cp -R flutter/bin/cache/artifacts/engine/linux-x64/shader_lib flutter-elinux/flutter/bin/cache/artifacts/engine/linux-arm64
+            rm -rf flutter
+            (cd /opt/flutter-elinux/flutter && git apply /workspace/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff)
+            popd
+            export PATH=/opt/flutter-elinux/bin:$PATH
+            (cd flutter && flutter-elinux build linux --verbose)
+            ls -la flutter/build/linux/arm64/release/bundle flutter/build/linux/arm64/release/bundle/lib
+            test -x flutter/build/linux/arm64/release/bundle/yuanhongsupport
+            export DEB_ARCH=arm64
+            python3 ./build.py --flutter --package flutter/build/linux/arm64/release/bundle
+
+      - name: Collect deb
+        run: |
+          mkdir -p out
+          f="out/YuanhongSupport-${{ env.VERSION }}-arm64-flutter.deb"
+          cp rustdesk-${{ env.VERSION }}.deb "$f"
+          dpkg-deb -I "$f"
+          dpkg-deb -I "$f" | grep -q "Architecture: arm64"
+          dpkg-deb -c "$f" | grep -E "systemd/|applications/|yuanhongsupport$|librustdesk.so"
+          dpkg-deb --fsys-tarfile "$f" | tar -xO ./usr/share/yuanhongsupport/yuanhongsupport > /tmp/bin
+          file /tmp/bin
+
+      - name: Upload
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: yuanhong-customer-linux-flutter-arm64
+          path: ./out
+          if-no-files-found: error
+
   staff-macos:
     name: staff (macos ${{ matrix.job.arch }})
     needs: [generate-bridge]
@@ -745,7 +902,7 @@ jobs:
 
   release:
     # Windows builds gate the release; mac dmgs are attached when they succeed.
-    needs: [staff-x64, customer-x86, customer-x64, customer-linux, customer-linux-arm, staff-macos]
+    needs: [staff-x64, customer-x86, customer-x64, customer-linux, customer-linux-arm, customer-linux-flutter-arm64, staff-macos]
     if: ${{ !cancelled() && needs.staff-x64.result == 'success' && needs.customer-x86.result == 'success' }}
     runs-on: ubuntu-22.04
     steps:
